@@ -1,5 +1,61 @@
 # Changelog
 
+## v3.1.0 (2026-12-07)
+
+### 数据安全与证据新鲜度
+- 登记同名不同内容文件时默认分配新路径，不再静默覆盖；仅显式 `--replace` 允许替换，临时复制文件使用唯一名称。登记失败时保留原有有效记录。
+- 下载路径分配同时避开登记记录与磁盘现存文件。
+- 受验证据卡新增 `analysis_sha256`；Build 强制核对源 analysis、当前全文 SHA-256 与文本哈希。源卡删除/修改或全文替换后，旧 verified 卡自动隔离；`status` 区分 fresh 与 stale/孤立卡。
+
+### 题录与页码硬校验
+- 新增共享题录契约，贯通 `check-meta / fetch / register / audit / build`；`metadata_verified` 必须具有非空 `verification_sources`，并校验 ID、字段类型、星级、版本引用与循环。
+- `check-meta --verify-doi` 实际比对 Crossref 题名、作者和年份（兼容线上优先年份）；冲突返回 1，请求失败返回 2。非法星级改为可读错误而非异常崩溃。
+- PyMuPDF/pypdf 提取 PDF page labels；证据 `printed_page` 必须与实际页码标签一致，未知仍为 `null`。页码标签纳入文本哈希，提取格式升级后旧原生缓存自动重建，人工视觉转录仍受保护。
+
+### 交付一致性与工程验收
+- 身份或当前文件失效的人工摘要不再残留交付件，原文按内容哈希归档至 `03_工作底稿/manual_summaries/archive/`。
+- 综合观察新增 `03_工作底稿/synthesis.json` 逐条绑定模式；`consensus` 至少两篇文献、`gap` 强制检索范围。旧 Markdown 兼容保留，但每个句子/条目均须含合法 claim。
+- 下载报告存在失败项时 CLI 返回非 0；非 PDF 的 skim/locate 统一显示“非原版分页-段N”。
+- 回归测试覆盖不覆盖、全文/源卡漂移、DOI 冲突、非法字段、印刷页码、失效摘要归档、结构化综合观察和 CLI 退出码。
+
+### 打包与分发
+- 新增 `install.sh`：一键克隆/更新仓库并在技能目录内创建 `.venv-litscout`、安装依赖；支持 `--in-place` 与 `LITSCOUT_SKILL_DIR` 指定技能目录。
+- README 补充 git clone、ZIP 下载、技能目录放置、依赖安装、验证、更新与卸载说明。
+
+## v3.0.0 (2026-12-07)
+
+### 防幻觉与正确性修复（P0）
+- **综合观察中文正则边界修复**：`build_matrix.py` 将 `\bR\d+-C\d+\b` 改为 ASCII 负向断言，彻底堵住紧邻汉字时漏检幻觉编号（如 `与R99相反`）的漏洞。
+- **四件交付物 100% 同源**：`build_deliverables.py` 改为直接复用 `build_matrix.build()` 的严格重验结果，统一 `identity_status + file_status` 判定、补齐免费全文计数、过滤 `rejected` 与非首选版本，并全面改用原子写防止中断丢失人工速读段。
+- **版本去重字段生效**：统一 `is_non_preferred_version()`，正式支持 `version_of`（同时兼容旧 `duplicate_of` / `is_preferred_version`）。
+- **防同名不同作者误取**：`audit_pdf.py` 在 `expected_authors` 非空时要求标题匹配同时满足作者或 DOI 匹配，不再仅凭精确标题放行；`build_matrix.py` 拦截未转录的 `garbled/no_text` 文本层。
+- **下载增量合并与健壮性**：`fetch_pdfs.py` 按 `paper_id` 合并写入 `download_report.json`（绝不覆盖 `register_pdf.py` 历史记录），修复 `unique_path` 撞名死循环，并将缺 `%%EOF` 截断归为可恢复异常以触发 `curl` 回退。
+- **复核预检与退出码**：`validate_evidence.py --skeleton` 在引文错页/定位失败或引文过短（<8 字符）时拒写模板并返回非 0；`register_pdf.py` 修正退出码返回。
+
+### Token 节省与执行效率升级（P1）
+- **`SKILL.md` 瘦身 ~65%**：按渐进式披露清除与 `references/` 的 2–3 遍重复，显著降低多轮上下文常驻开销；同步删除 `ranking.md` 过时手写模板。
+- **统一 CLI `scripts/litscout.py`**：新增 `init / status / check-meta / fetch / register / audit / read / validate / build` 一站式入口；`status` 用 ~20 行面板替代续跑时读取大 JSON。
+- **`reading_pack.py` 重构**：收紧中英文标题正则（排除 `32.5%` 小数与参考文献噪声）、智能定位学位论文摘要页与结论页（跳过封面/致谢），新增 `--pages` 与 `--search` 精准切片读取及跨页 `--locate`。
+- **批量校验与隔离复核上下文包**：`validate_evidence.py` 支持 `--batch` 目录模式，取消 `--skeleton` 向 stdout 倾倒大 JSON，并自动生成含引文前后 ±350 字原文的 `Rxx.review_pack.md` 防断章取义；支持相邻跨页引文 `pdf_page_end`。
+- **提速与自动化**：`audit_pdf.py` 增加 `native` 文本增量缓存与可选 `pymupdf` 优先引擎；`fetch_pdfs.py` 支持跨域名并发与按域限流及 `--from-papers`；`register_pdf.py` 新增 `--scan-dir` 扫漏与 `--dedupe-dir` 安全去重。
+
+### 学术实战工作流与多格式闭环升级
+- **本机用户档案与权限先行（Auth-First）**：新增 `~/.literature-scout/profile.json`（`litscout.py profile`，支持 `LITSCOUT_PROFILE` 覆盖，自动剥离任何密码/Token/Cookie 键名），默认语言偏好 `zh_priority`（中文核心优先＋外文权威补充，可切 `zh_only / balanced / en_priority`）；开工前先确认机构入口并一次登录，实现“先拿权限、一次交付”。
+- **多格式可读全文兜底与 CAJ 备读隔离**：新任务全文目录升级为 `02_全文文献/`（自动向后兼容旧 `02_全文PDF/`）。真 PDF 优先；PDF 不可得时支持纯标准库解析 HTML / MD / TXT / DOCX 并切分虚拟段落（矩阵与摘要强制明标 `非原版分页-段N`）；`.caj` 文件登记为 `caj_manual_only` 并在交付件单独暴露供 CAJViewer 人工阅读，绝不冒充 PDF 或混入自动矩阵。
+- **实战 9 项精进**：
+  1. `litscout.py search` 结构化检索 OpenAlex + Crossref（支持 `OPENALEX_API_KEY` 与共享额度耗尽自动降级 Crossref），自动落 `search_log.jsonl`，根治摘要式网页搜索张冠李戴；
+  2. `litscout.py init-card` 从 `pdf_audit.json` 自动带入双 SHA-256 生成证据卡骨架，消除手抄 64 位哈希报错；
+  3. `fetch_pdfs.py` 仅同域附加 `Referer` 并新增纯净 `curl` 第三级回退，修复 DSpace/ScholarWorks 跨站 Referer 与伪装 UA 触发的 403；`basic_pdf_check` 先判 HTML/CAJ 头再判最小体积；
+  4. `audit_pdf.py` / `register_pdf.py` 支持 `alt_title` 与 `alt_authors` 双语标题作者核验；
+  5. `reading_pack.py` 与 `validate_evidence.py` 自动折叠日文/中文古籍竖排 PDF 单字换行，同页 `--search` 重叠窗口自动合并，派生阅读件体积与 Token 消耗下降约 50%–85%；
+  6. `validate_evidence.py --skeleton` 改为增量保留未改动 claim 的既有复核结论，仅重审新增/修改项；引文采用单条 ≥4 且整条合并 ≥8 字符双阈值；
+  7. `build_deliverables.py` 对未获取全文篇目自动由题录字段生成结构化 `abstract_only` 信息卡，彻底消除空洞的“待撰写”；
+  8. `litscout.py status` 区分 `oa 未尝试` 与 `oa 已失败`，不再对已失败链接死循环推荐 `fetch`。
+
+### 架构精简、可移植性与测试（P2）
+- 公共函数与常量收敛至 `pipeline_common.py`，消除 3 处重复定义；去除文档中特定私有宿主工具硬编码，提升跨 Agent 平台可移植性。
+- 新增零外部网络依赖的自动化回归测试套件 `tests/test_pipeline.py`。
+
 ## v2.2.0 (2026-12-07)
 
 - `build_matrix.py` 新增综合观察硬校验：非占位段必须绑定已核验 claim；claim ID 须属本次矩阵收录集合；裸 Rxx 须属台账；违例退出码 2 拒写矩阵与审计，原文件不动。

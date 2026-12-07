@@ -1,16 +1,16 @@
-# 证据卡、独立复核与矩阵规则
+# 证据卡、隔离复核与矩阵聚合规则
 
-## 1. 证据卡的作用
+内容：1. 证据卡结构；2. 预检与隔离复核；3. 同源准入与综合观察；4. 矩阵列与聚合规则。
 
-证据卡是文献事实进入矩阵的唯一入口。自然语言速读摘要用于阅读，不可直接作为矩阵数据源。每张卡绑定 `paper_id`、PDF SHA-256、逐页文本 SHA-256 和阅读覆盖。
+## 1. 证据卡结构（`03_工作底稿/analysis/Rxx.analysis.json`）
 
-## 2. analysis/Rxx.analysis.json 结构
+证据卡是文献事实进入矩阵与深读摘要的唯一入口，绑定 `paper_id`、`pdf_sha256`、`text_sha256` 与 `coverage`。**务必使用 `litscout.py init-card <dir> R01` 自动预填骨架与双 SHA-256**（禁止手抄 64 位哈希；重提取文本后可用 `--refresh-hash` 刷新）：
 
 ```json
 {
   "paper_id": "R01",
   "pdf_sha256": "与 pdf_audit.json 一致",
-  "text_sha256": "与 Rxx.pages.json 一致",
+  "text_sha256": "与 R01.pages.json 一致",
   "coverage": "targeted_fulltext",
   "claims": [
     {
@@ -20,16 +20,17 @@
       "evidence": [
         {
           "pdf_page": 8,
+          "pdf_page_end": null,
           "printed_page": "132",
-          "quote": "支持该结论的逐字原文"
+          "quote": "支持该结论的逐字原文（规范化后不少于 8 个字符）"
         }
       ]
     },
     {
       "claim_id": "R01-C02",
       "claim_type": "others_view",
-      "claim": "作者转述并批判某观点……",
-      "original_source": "原文注明的人名与文献；未写明则留空",
+      "claim": "作者转述并评析某观点……",
+      "original_source": "原文注明的人名与文献；未写明留空",
       "evidence": [
         {"pdf_page": 9, "printed_page": null, "quote": "……"}
       ]
@@ -51,93 +52,59 @@
 }
 ```
 
-`claim_type` 仅允许：
+- `claim_type` 仅允许：`author_claim`（作者自持）/ `others_view`（作者引用或批判的他人观点）/ `reviewer_inference`（仅作推断，不得进入文献事实列）。
+- `relation_type` 仅允许：`support` / `challenge` / `method` / `material` / `background` / `gap` / `none`。无预设立场时避免滥用 `support/challenge`。
+- **引文规则**：每条 claim 至少一条非空逐字原文，单条引文规范化后 ≥4 字符且整条 claim 合并引文 ≥8 字符（兼顾古籍/缺字拆段与防敷衍短词）；保持原文字形（繁简不互转）。若核心句子恰好跨连续两页，可填写 `pdf_page_end`（须为 `pdf_page + 1`）。`printed_page` 未知填 `null`；若填写，必须与 `pages.json` 中对应 PDF page label 完全一致（跨页用范围，连字符 `-/–/—` 等价），否则预检和 Build 均拒绝。
+- **阅读覆盖与非 PDF 可读版标注**：`abstract_only` 仅用于初筛；`structured_skim` 仅用于速读摘要；核心矩阵默认仅接受 `targeted_fulltext`。乱码/扫描件须先完成 `text_source=visual_manual` 转录并重跑 `audit`。若原文为 HTML/MD/TXT/DOCX 可读版（`pagination_type == "virtual_section"`），`pdf_page` 填写 `Rxx.pages.json` 中的虚拟段序号，矩阵与摘要会自动渲染为 `HTML 非原版分页-段N` 并附注“正式引用页码须另核原刊”；`caj_manual_only` 文件禁止建卡入矩阵。
 
-- `author_claim`：作者自己的主张或结论。
-- `others_view`：作者引用、转述或批判的他人观点，不能归为作者自持。
-- `reviewer_inference`：阅读者推断；原则上放在 `topic_relevance`，不得冒充文献事实。
+## 2. 预检与增量隔离语义复核
 
-`relation_type` 仅允许 `support / challenge / method / material / background / gap / none`。没有固定中心论点时，不使用 `support/challenge` 描述“支持我方/反对我方”，改为说明与研究问题的关系。
+1. **批量预检并增量生成复核模板＋上下文包**：
+   ```bash
+   litscout.py validate <dir> --skeleton [--paper R01]
+   ```
+   - 脚本先校验全部哈希、引文长度与逐字页码/段号定位（错页自动提示单页或跨页实际位置）。**有任何预检错误直接拒写模板并返回非 0**，防止浪费复核 token。
+   - **增量保留机制**：若 `reviews/Rxx.review.json` 已存在，`(claim_id, claim_sha256)` 未变且已有复核结论的条目会**自动保留**，仅将新增或修改过的 claim 重置为 `result: null`；同时 `Rxx.review_pack.md` 只为待核条目展开 **±350 字原文上下文**（竖排单字换行自动折叠）。
+2. **隔离执行**：在独立上下文中**仅提供** `Rxx.review_pack.md` 与 `Rxx.review.json`，禁止传入撰写者推理过程或依赖记忆补背景。复核者仅填写 `result`（`supported / contradicted / insufficient / unclear`）与 `note`。
+3. **验收落盘**：
+   ```bash
+   litscout.py validate <dir> [--paper R01]
+   ```
+   仅 `supported` 且 `claim_sha256` 匹配、引文定位通过的 claim 标记 `passed`。修改 claim 文字、类型或引文后哈希自动变化，必须重新复核。
 
-每条 claim 至少一条非空引文。引文必须逐字来自指定 `pdf_page`；脚本只做空白、连字符换行等保守规范化，不允许语义近似替代。`printed_page` 未知用 `null`。直接引语和转述必须区分。
+## 3. 同源准入与综合观察硬校验
 
-## 3. 阅读覆盖
+运行 `litscout.py build <dir>` 时，`build_matrix.py` 与 `build_deliverables.py` 共享同一套严格重算闸门（`verify_again`）：
 
-- `abstract_only`：初筛；不能生成全文局限、共识、分歧或研究缺口。
-- `structured_skim`：生成速读摘要；默认不进入核心矩阵。
-- `targeted_fulltext`：全文处理并精读相关章节；核心矩阵默认仅接受这一级。
+- 校验 `metadata_status == metadata_verified` 及 `verification_sources`、非重复版本（`version_of` / `duplicate_of`）、全文 `identity_status == verified` 且 `file_status == valid`、非未转录的 `garbled/no_text`、当前全文 SHA-256、源 analysis 哈希、文本哈希、`coverage == targeted_fulltext`、`review_mode == isolated`、每条 claim 哈希、印刷页码与引文可重定位。
+- 失败原因写入 `03_工作底稿/matrix_audit.json`，四件交付物数字 100% 一致。
+- **综合观察优先结构化**：在 `03_工作底稿/synthesis.json` 逐条填写，而不是直接改交付 Markdown：
 
-扫描件、乱码或提取不完整时，先 OCR/视觉阅读并补齐可定位文本；无法定位就标限制，不得凭印象填写引文。
+  ```json
+  {
+    "observations": [{
+      "observation_type": "comparison",
+      "content": "两项研究在……方面可比较",
+      "based_on_claims": ["R01-C01", "R02-C03"],
+      "scope": "本次检索样本与法域"
+    }]
+  }
+  ```
 
-## 4. 独立语义复核
+  `observation_type` 可选 `consensus/disagreement/gap/comparison/other`；`consensus` 至少绑定两篇文献，`gap` 必须填 `scope`。为兼容旧任务，仍可保留矩阵中的人工段，但**每个句子/条目都必须含合法 claim ID**，不能只靠段内任意一个编号为整段背书。
+- 段内每个 `Rxx-Cyy` 必须属于本次矩阵收录集合，每个裸 `Rxx` 必须存在于台账；任一违例以退出码 `2` 拒写交付件与审计，原文件不动。
 
-复核者处于新的独立上下文，只收到基本题录、待核 claim 和对应原文片段，不接收撰写者的论证过程，也不依赖模型记忆补背景。
+## 4. 矩阵列与聚合规则
 
-`reviews/Rxx.review.json`：
-
-```json
-{
-  "paper_id": "R01",
-  "review_mode": "isolated",
-  "reviews": [
-    {
-      "claim_id": "R01-C01",
-      "claim_sha256": "validate_evidence.py 显示的哈希",
-      "result": "supported",
-      "note": "原文直接支持该限定范围内的结论"
-    }
-  ]
-}
-```
-
-结果仅允许 `supported / contradicted / insufficient / unclear`。只有 `supported` 通过。claim 文字、类型或证据改变后必须重新计算哈希并复核，不能沿用旧结论。
-
-可用以下命令只计算哈希和检查结构，再生成复核输入：
-
-```bash
-python3 scripts/validate_evidence.py 03_工作底稿/analysis/Rxx.analysis.json 03_工作底稿/text/Rxx.pages.json
-```
-
-一键生成隔离复核模板（哈希预填，复核者只填 result/note，省去手写哈希脚本）：
-
-```bash
-python3 scripts/validate_evidence.py 03_工作底稿/analysis/Rxx.analysis.json 03_工作底稿/text/Rxx.pages.json \
-  --skeleton 03_工作底稿/reviews/Rxx.review.json
-```
-
-引文错页时校验器全篇搜索并提示实际页码；亦可用 `scripts/reading_pack.py --text-dir text --paper Rxx --locate "引文"` 定位，避免靠行偏移猜页码反复返工。
-
-## 5. 矩阵准入
-
-`validate_evidence.py` 自动检查：
-
-- paper、PDF 和文本哈希是否一致；
-- claim ID 是否唯一且属于该论文；
-- 引文是否存在于指定页；
-- 阅读覆盖是否达到核心矩阵要求；
-- 独立复核是否存在、哈希是否匹配、结果是否支持；
-- 选题价值与局限是否引用有效 claim。
-
-`build_matrix.py` 再交叉检查 `pdf_audit.json`：只有 `identity_status=verified`、PDF/文本哈希一致的证据卡进入矩阵。失败原因写入 `matrix_audit.json`，不得静默丢弃。
-
-重跑时保留的人工"综合观察（推断）"段受硬校验：非占位内容必须绑定至少一个已核验 claim；段内每个 claim ID 必须属于本次矩阵收录集合，每个裸 Rxx 必须存在于台账；违例时脚本以退出码 2 拒写矩阵与审计，原文件保持不动。修正引用后重跑，不得绕过校验手写矩阵。
-
-## 6. 聚合规则
-
-- 矩阵每行的事实都来自已核验 claim，并显示 claim ID；无证据写“未核实”。
-- “对选题的价值”单独标为 AI 推断，只能引用已核验 claim，不生成新的文献事实。
-- “共识”至少需要两项独立研究明确支持同一命题，且不是简单重复引用同一来源；样本不足时不输出共识。
-- “分歧”必须针对同一命题，并核对问题、法域、时间、概念定义和方法是否可比；不能仅因措辞不同就判争议。
-- “通说/少数说”不得根据本次样本次数直接认定，除非有已核验的权威文献明确如此评价。
-- 研究缺口默认写“在本次检索范围和样本内尚未发现……”，并附检索日期、数据库、检索式和纳排标准。
-- 不把“本次没检索到”改写为“国内尚无研究”“学界从未讨论”。
-- 预印本、会议版和期刊版关联后只作为一项研究参与共识计数。
-- 聚合性判断仍是 AI 推断，应与单篇文献事实分区，并给出来源 claim ID。
-
-推荐矩阵列：
+脚本生成的单篇证据矩阵固定为 4 列，后附“原文证据索引”、“综合观察（推断）”与“未进入矩阵的记录”：
 
 ```text
-编号｜核心主张（claim IDs）｜他人观点/争议（claim IDs）｜方法与材料（claim IDs）｜对选题的价值（AI 推断）｜阅读覆盖与限制
+编号｜文献事实（已核验）｜对选题的价值（AI 推断）｜覆盖与限制
 ```
 
-矩阵后附“综合观察（推断）”和“本次样本边界”，不得把综合观察写成无需证据的确定事实。
+撰写“综合观察（推断）”时严守以下规则：
+- **共识**：至少两项独立研究明确支持同一命题，非转引同一来源；单篇不推共识；关联版本（`version_of`）只计一项研究。
+- **分歧**：须核对问题、法域、时间、概念定义与方法可比，不因措辞不同轻判分歧。
+- **通说/少数说**：不得凭样本频次自行认定，除非有已核验权威文献明言。
+- **研究缺口**：默认写“在本次检索范围和样本内尚未发现……”，附检索日期、数据库与纳排边界，禁写“学界尚无研究”。
+- **分区绑定**：聚合观察均属 AI 推断，每条须绑定具体已核验 `Rxx-Cyy`。
