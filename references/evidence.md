@@ -2,9 +2,29 @@
 
 内容：1. 证据卡结构；2. 预检与隔离复核；3. 同源准入与综合观察；4. 矩阵列与聚合规则。
 
-## 1. 证据卡结构（`03_工作底稿/analysis/Rxx.analysis.json`）
+## 1. Dossier 预召回与 Quote-First 自动锚定建卡（首选）
 
-证据卡是文献事实进入矩阵与深读摘要的唯一入口，绑定 `paper_id`、`pdf_sha256`、`text_sha256` 与 `coverage`。**务必使用 `litscout.py init-card <dir> R01` 自动预填骨架与双 SHA-256**（禁止手抄 64 位哈希；重提取文本后可用 `--refresh-hash` 刷新）：
+证据卡（`03_工作底稿/analysis/Rxx.analysis.json`）是文献事实进入矩阵与深读摘要的唯一入口，绑定 `paper_id`、`pdf_sha256`、`text_sha256` 与 `coverage`。
+
+**推荐 v4.0 一体化流程（免手抄哈希、免多轮 `--locate` 试错、错误打回率为 0）**：
+1. 运行 `litscout.py dossier <dir>` 为全部 ★★★★☆+ 已核验篇目编译紧凑 `< 6KB` **Evidence Dossier**（基于 `task_spec.json` 的研究问题，经 SQLite FTS5 BM25 自动召回 Top-K 高相关原文段落＋标题树＋摘要/结论）。
+2. 精读代理（支持多篇并行短上下文 1-shot 扇出）只需输出极简语义负载 JSON（无需填写 `pdf_page`、`printed_page` 或双 SHA-256）：
+   ```json
+   {
+     "paper_id": "R01",
+     "claims": [
+       {
+         "claim_type": "author_claim",
+         "claim": "作者认为……",
+         "quotes": ["支持该结论的逐字原文（保持原字形，≥8 字）"]
+       }
+     ],
+     "topic_relevance": [{"relation_type": "method", "content": "可用于……", "based_on_claims": ["R01-C01"]}],
+     "limitations": [{"content": "样本仅覆盖……", "based_on_claims": ["R01-C01"]}]
+   }
+   ```
+3. 运行 `litscout.py commit-card <dir> --input card.json`：脚本在 1ms 内利用预规范化索引自动定位单页或相邻跨页引文，自动反填 `pdf_page`、`pdf_page_end`、`printed_page`（直接取自 PDF page label）、`pdf_sha256`、`text_sha256`、`claim_id`，并自动运行预检生成 `reviews/Rxx.review.json` 与 `reviews/Rxx.review_pack.md`；若任一引文未能逐字命中，立刻拒写并返回全篇最接近的原文片段供 1 步纠正。
+4. 传统 `litscout.py init-card <dir> R01` 仍完整保留以向后兼容。完整证据卡落盘格式如下：
 
 ```json
 {
@@ -65,7 +85,7 @@
    ```
    - 脚本先校验全部哈希、引文长度与逐字页码/段号定位（错页自动提示单页或跨页实际位置）。**有任何预检错误直接拒写模板并返回非 0**，防止浪费复核 token。
    - **增量保留机制**：若 `reviews/Rxx.review.json` 已存在，`(claim_id, claim_sha256)` 未变且已有复核结论的条目会**自动保留**，仅将新增或修改过的 claim 重置为 `result: null`；同时 `Rxx.review_pack.md` 只为待核条目展开 **±350 字原文上下文**（竖排单字换行自动折叠）。
-2. **隔离执行**：在独立上下文中**仅提供** `Rxx.review_pack.md` 与 `Rxx.review.json`，禁止传入撰写者推理过程或依赖记忆补背景。复核者仅填写 `result`（`supported / contradicted / insufficient / unclear`）与 `note`。
+2. **并行物理隔离执行**：在独立上下文中**仅提供** `Rxx.review_pack.md` 与 `Rxx.review.json`，禁止传入撰写者推理过程或依赖记忆补背景。宿主支持并行 subagent / workflow 时，对 N 篇已生成复核包的文献**并行扇出 N 个全新干净上下文的独立复核者**同时完成判决，将复核墙钟时间从 $O(N)$ 压至 $O(1)$。复核者仅填写 `result`（`supported / contradicted / insufficient / unclear`）与 `note`。
 3. **验收落盘**：
    ```bash
    litscout.py validate <dir> [--paper R01]

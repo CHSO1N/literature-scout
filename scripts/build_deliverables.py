@@ -23,10 +23,12 @@ from pipeline_common import (
     atomic_write_text,
     audit_file_freshness,
     audit_map,
+    compute_priority,
     is_non_preferred_version,
     load_json,
     paper_map,
     paper_sort_key,
+    relevance_of,
     task_paths,
 )
 
@@ -65,8 +67,16 @@ def doc_link(paper, audits, out_dir):
 
 
 def stars(paper):
-    n = max(0, min(5, int(paper.get("relevance_stars") or 0)))
+    _, n = compute_priority(paper)
+    n = max(0, min(5, int(n or 0)))
     return "★" * n + "☆" * (5 - n)
+
+
+def score_badge(paper):
+    score, _ = compute_priority(paper)
+    rel = relevance_of(paper)
+    lvl = paper.get("authority_level") or "待核"
+    return "%.2f (R%d/%s)" % (score, rel, lvl)
 
 
 def fmt_authors(paper):
@@ -141,9 +151,9 @@ def build_list(topic, papers, audits, verified_rows, excluded_cards, out_dir):
         "# 文献排序清单" + ("：" + topic if topic else ""),
         "",
         "> 阅读顺序建议：本清单 → 《文献摘要》 → 《文献综述矩阵》；原文见 `%s/`。" % docs_dir,
-        "> 排序：相关度星级降序 → 可参考性级别 → 年份降序。`Rxx` 为稳定编号，调星不改编号。",
+        "> 排序与综合星级：综合相关度 $R$ 与权威度 $A$ 几何加权（$S = R^{0.62} A^{0.38}$，$R\\le 1$ 离题不计入）降序 → 年份降序。`Rxx` 为稳定编号，调分不改编号。",
         "> 状态：✅ 已下载且身份核验（PDF 或可读版）｜ 📄 CAJ 备读（需 CAJViewer 人工阅读，未自动核验）"
-        "｜ 🔗 有免费全文未下载 ｜ ⛔ 待获取或待核。星级为推断，须用户验收。",
+        "｜ 🔗 有免费全文未下载 ｜ ⛔ 待获取或待核。评分含推断，须用户验收。",
         "",
     ]
     if suggest:
@@ -161,9 +171,9 @@ def build_list(topic, papers, audits, verified_rows, excluded_cards, out_dir):
         lines.append("")
 
     table("✅ 已下载且身份已核验", good,
-          ["编号", "相关度", "级别", "标题", "作者（年份）", "出处", "层级", "全文", "参考点"],
+          ["编号", "综合星级", "综合分(相关/权威)", "标题", "作者（年份）", "出处", "层级", "全文", "参考点"],
           lambda p: [
-              p["paper_id"], stars(p), p.get("authority_level") or "待核",
+              p["paper_id"], stars(p), score_badge(p),
               p.get("title"),
               "%s（%s）" % (fmt_authors(p), p.get("year") or "?"),
               venue_line(p),
@@ -173,9 +183,9 @@ def build_list(topic, papers, audits, verified_rows, excluded_cards, out_dir):
           ])
     if caj:
         table("📄 CAJ 备读（人工阅读，未进入自动核验）", caj,
-              ["编号", "相关度", "级别", "标题", "作者（年份）", "出处", "文件", "参考点"],
+              ["编号", "综合星级", "综合分(相关/权威)", "标题", "作者（年份）", "出处", "文件", "参考点"],
               lambda p: [
-                  p["paper_id"], stars(p), p.get("authority_level") or "待核",
+                  p["paper_id"], stars(p), score_badge(p),
                   p.get("title"),
                   "%s（%s）" % (fmt_authors(p), p.get("year") or "?"),
                   venue_line(p),
@@ -183,21 +193,25 @@ def build_list(topic, papers, audits, verified_rows, excluded_cards, out_dir):
                   p.get("reference_use") or "见摘要",
               ])
     table("🔗 未下载但有免费全文", link,
-          ["编号", "相关度", "级别", "标题", "作者（年份）", "出处", "免费全文"],
+          ["编号", "综合星级", "综合分(相关/权威)", "标题", "作者（年份）", "出处", "免费全文"],
           lambda p: [
-              p["paper_id"], stars(p), p.get("authority_level") or "待核",
+              p["paper_id"], stars(p), score_badge(p),
               p.get("title"),
               "%s（%s）" % (fmt_authors(p), p.get("year") or "?"),
               venue_line(p), p.get("oa_url") or "",
           ])
     table("⛔ 待获取或待核", pending,
-          ["编号", "相关度", "级别", "标题", "作者（年份）", "出处", "原因与获取路径"],
+          ["编号", "综合星级", "综合分(相关/权威)", "标题", "作者（年份）", "出处", "原因与获取路径"],
           lambda p: [
-              p["paper_id"], stars(p), p.get("authority_level") or "待核",
+              p["paper_id"], stars(p), score_badge(p),
               p.get("title"),
               "%s（%s）" % (fmt_authors(p), p.get("year") or "?"),
               venue_line(p), p.get("access_note") or "待获取",
           ])
+    spec_path = task_paths(os.path.dirname(os.path.abspath(out_dir)))["task_spec"]
+    spec = load_json(spec_path) if os.path.isfile(spec_path) else {}
+    shortfall_note = ((spec.get("search_plan") or {}).get("shortfall_note")
+                      or spec.get("shortfall_note") or "").strip()
     lines += [
         "---", "",
         "## 附：检索、版本与验收记录（事实）", "",
@@ -205,9 +219,12 @@ def build_list(topic, papers, audits, verified_rows, excluded_cards, out_dir):
         % (active_count, len(inactive), len(good), len(caj), len(link), len(pending)),
         "- 通过矩阵级复验的深读证据卡 %d 篇（排除未达标证据卡 %d 份，详见 `03_工作底稿/matrix_audit.json`）。"
         % (len(verified_rows), len(excluded_cards)),
-        "- 本清单由 build_deliverables.py 同源生成，非手写；检索式与原始响应见 `03_工作底稿/search_log.jsonl`。",
-        "",
+        "- 本清单由 build_deliverables.py 同源生成，非手写；常规目标 20–25 篇（离题 R<=1 绝不凑数），检索式与原始响应见 `03_工作底稿/search_log.jsonl`。",
     ]
+    if active_count < 20:
+        lines.append("- **篇数不足 20 篇说明**：%s" % (
+            shortfall_note or "当前有效强相关文献少于 20 篇（严格排除离题文献不凑数；请在 task_spec.json 补充检索边界说明）。"))
+    lines.append("")
     path = os.path.join(out_dir, "文献排序清单.md")
     atomic_write_text(path, "\n".join(lines))
     return path
@@ -370,7 +387,7 @@ def build_guide(papers, audits, verified_rows, out_dir):
         "4. 需要核对原文时，按编号到 `%s/` 打开对应文件，跳到摘要所注页码；CAJ 文件请用 CAJViewer 打开。" % docs_dir, "",
         "## 编号与状态", "",
         "- `Rxx` 是稳定编号，清单/摘要/矩阵/PDF 文件名一一对应；调星不改编号。",
-        "- 星级＝相关度（★★★★★ 核心必用 … ★☆☆☆☆ 边缘），不是论文质量排名。",
+        "- 星级＝综合推荐星级（相关度 $R$ 与权威度 $A$ 几何加权 $S = R^{0.62} A^{0.38}$；离题 $R\\le 1$ 淘汰不计入），清单一并展示综合分与 $R/A$ 明细。",
         "- ✅ 身份已核验 ｜ 📄 CAJ 备读（人工阅读，未自动核验）｜ 🔗 有免费全文未下载 ｜ ⛔ 待获取或待核；⛔ 篇只给题录与获取路径，不作全文结论。",
         "- 页码默认 PDF 页序号；期刊印刷页码在摘要/证据卡中另注，二者不混用。",
         "- 来自 HTML/MD/TXT/DOCX 可读版的引文标「非原版分页-段N」，正式引用前须核对原刊页码。", "",

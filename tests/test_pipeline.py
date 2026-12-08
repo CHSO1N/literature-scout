@@ -1009,5 +1009,300 @@ class TestLiteratureScoutV3(unittest.TestCase):
                 os.environ["LITSCOUT_PROFILE"] = old_env
 
 
+class TestLiteratureScoutV4(unittest.TestCase):
+    """v4.0 零转抄导入、魔数内容扫漏、FTS5 索引、Quote-First 自动锚定与对抗性防幻觉测试。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_import_bib_multiformat_dedup_enrich_and_authority(self):
+        """P0: RIS + CNKI/RefWorks + BibTeX 零转抄导入、去重补全、SHA-256 溯源与核心刊字典。"""
+        task_dir = os.path.join(self.root, "imp_task")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(litscout.main(["init", task_dir, "--topic", "唐律疏议疑罪从赎"]), 0)
+
+        ris_path = os.path.join(self.root, "wanfang.ris")
+        with open(ris_path, "w", encoding="utf-8") as h:
+            h.write(
+                "TY  - JOUR\n"
+                "TI  - 中国古代社会疑罪处理初探\n"
+                "AU  - 金钟\n"
+                "PY  - 2015\n"
+                "JO  - 江苏社会科学\n"
+                "SP  - 155\n"
+                "EP  - 163\n"
+                "DO  - 10.3969/j.issn.1003-8671.2015.06.022\n"
+                "AB  - 封建社会的主干为罪疑从有惟轻。\n"
+                "ER  -\n"
+            )
+        cnki_path = os.path.join(self.root, "cnki.txt")
+        with open(cnki_path, "w", encoding="utf-8") as h:
+            h.write(
+                "RT Journal Article\n"
+                "T1 中国古代社会疑罪处理初探\n"
+                "A1 金钟\n"
+                "YR 2015\n"
+                "JF 江苏社会科学\n"
+                "LK https://example.org/cnki/r01\n\n"
+                "RT Dissertation\n"
+                "T1 唐代刑法原则考论\n"
+                "A1 冯红\n"
+                "YR 2010\n"
+                "PB 河北大学\n"
+                "AB 以唐律疏议为中心讨论刑法原则。\n"
+            )
+        bib_path = os.path.join(self.root, "extra.bib")
+        with open(bib_path, "w", encoding="utf-8") as h:
+            h.write(
+                "@article{zhang2025,\n"
+                "  title={中古时期的财产刑},\n"
+                "  author={张春海},\n"
+                "  year={2025},\n"
+                "  journal={北京大学学报（哲学社会科学版）},\n"
+                "  pages={100--115}\n"
+                "}\n"
+            )
+
+        with redirect_stdout(io.StringIO()):
+            code = litscout.main(["import-bib", task_dir, ris_path, cnki_path, bib_path])
+        self.assertEqual(code, 0)
+
+        p = pc.task_paths(task_dir)
+        _, papers = pc.paper_map(pc.load_json(p["papers"]))
+        self.assertEqual(len(papers), 3)
+        r01 = papers["R01"]
+        self.assertEqual(r01["metadata_status"], "metadata_verified")
+        self.assertEqual(r01["pages"], "155-163")
+        self.assertEqual(r01["official_url"], "https://example.org/cnki/r01")
+        self.assertEqual(r01["authority_level"], "A")
+        self.assertTrue(any(s.startswith("import:wanfang.ris#sha256:") for s in r01["verification_sources"]))
+        self.assertEqual(papers["R03"]["authority_level"], "A+")
+        self.assertEqual(litscout.main(["check-meta", task_dir]), 0)
+
+    @unittest.skipUnless(_HAS_PDF_BACKEND, "requires pypdf or pymupdf")
+    def test_magic_bytes_extensionless_and_content_match_adversarial(self):
+        """P0 对抗测试: 无后缀真 PDF 自动识别登记；伪装 HTML 拒收；通用名按首页内容匹配且防同名不同作者。"""
+        task_dir = os.path.join(self.root, "magic_task")
+        dl_dir = os.path.join(self.root, "downloads")
+        os.makedirs(dl_dir)
+        with redirect_stdout(io.StringIO()):
+            litscout.main(["init", task_dir, "--topic", "魔数测试"])
+        p = pc.task_paths(task_dir)
+        pc.atomic_write_json(p["papers"], {
+            "topic": "魔数测试",
+            "papers": [{
+                "paper_id": "R01",
+                "title": "Tang Code Doubtful Crimes and Redemption",
+                "authors": ["Alice Chen"],
+                "year": 2024,
+                "venue": "Journal of Legal History",
+                "document_type": "article",
+                "metadata_status": "metadata_verified",
+                "verification_sources": ["https://example.org/r01"],
+            }],
+        })
+        # 1) 无后缀伪装 HTML 必须被拒收
+        fake_noext = os.path.join(dl_dir, "fake_login")
+        with open(fake_noext, "wb") as h:
+            h.write(b"<!doctype html><html><body>Please Login</body></html>" + b" " * 15000)
+        self.assertEqual(pc.sniff_file_format(fake_noext), "html")
+
+        # 2) 无后缀同标题不同作者 PDF（对抗样本）绝不能被内容扫漏自动归入 R01
+        wrong_author = os.path.join(dl_dir, "pdf")
+        make_minimal_pdf(wrong_author, [
+            "Tang Code Doubtful Crimes and Redemption\nAuthor: Bob Wang\nPage 1 body.",
+            "Page 2 body text.",
+        ])
+        self.assertEqual(pc.sniff_file_format(wrong_author), "pdf")
+        with redirect_stdout(io.StringIO()):
+            litscout.main(["register", task_dir, "--scan-dir", dl_dir, "--content-match", "--auto-register"])
+        self.assertFalse(os.path.isfile(p["download_report"]))
+
+        # 3) 放入真实作者的无后缀 PDF `pdf (1)` → 自动内容扫漏归位并补齐 .pdf 扩展名
+        right_pdf = os.path.join(dl_dir, "pdf (1)")
+        make_minimal_pdf(right_pdf, [
+            "Tang Code Doubtful Crimes and Redemption\nAuthor: Alice Chen\nPage 1 body.",
+            "Page 2 detailed discussion on redemption.",
+        ])
+        with redirect_stdout(io.StringIO()):
+            code = litscout.main(["register", task_dir, "--scan-dir", dl_dir, "--content-match", "--auto-register"])
+        self.assertEqual(code, 0)
+        dl_rep = pc.load_json(p["download_report"])
+        self.assertEqual(dl_rep[0]["status"], "basic_valid")
+        self.assertTrue(dl_rep[0]["path"].endswith(".pdf"))
+
+    @unittest.skipUnless(_HAS_PDF_BACKEND, "requires pypdf or pymupdf")
+    def test_parallel_audit_fts5_dossier_commit_card_and_local_snowball(self):
+        """P1+P2 全链路: 并行审计 → FTS5 查证 → Dossier 预召回 → Quote-First 自动锚定(含错字拦截) → 本地共被引挖掘 → stats。"""
+        task_dir = os.path.join(self.root, "v4_e2e")
+        with redirect_stdout(io.StringIO()):
+            litscout.main(["init", task_dir, "--topic", "Tang Doubtful Crimes"])
+        p = pc.task_paths(task_dir)
+        spec = pc.load_json(p["task_spec"])
+        spec["research_questions"] = ["How did Tang Code handle doubtful crimes through redemption?"]
+        pc.atomic_write_json(p["task_spec"], spec)
+
+        pdf1 = make_minimal_pdf(os.path.join(self.root, "a.pdf"), [
+            "Tang Code Redemption Rules\nAuthor: Alice Chen\nAbstract: Doubtful crimes were resolved by copper redemption.",
+            "Section 1 Analysis\nUnder Tang Code Article 25 doubtful crimes allow statutory copper redemption for fairness.",
+            "References\nSee classic study and Tang Code commentary for historical comparison.",
+        ])
+        pdf2 = make_minimal_pdf(os.path.join(self.root, "b.pdf"), [
+            "Judicial Proof in Tang Dynasty\nAuthor: David Lin\nAbstract: Proof standards interacted with redemption.",
+            "Section 2 Findings\nLocal magistrates applied copper redemption when evidentiary chains remained incomplete.",
+            "Conclusion\nRedemption mitigated wrongful executions in medieval Chinese criminal justice.",
+        ])
+        pc.atomic_write_json(p["papers"], {
+            "topic": "Tang Doubtful Crimes",
+            "papers": [
+                {
+                    "paper_id": "R01", "title": "Tang Code Redemption Rules", "authors": ["Alice Chen"],
+                    "year": 2024, "venue": "Law Review", "document_type": "article",
+                    "relevance_stars": 5, "authority_level": "A",
+                    "metadata_status": "metadata_verified", "verification_sources": ["https://example.org/1"],
+                },
+                {
+                    "paper_id": "R02", "title": "Judicial Proof in Tang Dynasty", "authors": ["David Lin"],
+                    "year": 2023, "venue": "History Review", "document_type": "article",
+                    "relevance_stars": 4, "authority_level": "A",
+                    "metadata_status": "metadata_verified", "verification_sources": ["https://example.org/2"],
+                },
+            ],
+        })
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(litscout.main(["register", task_dir, "--file", "R01=" + pdf1, "--file", "R02=" + pdf2]), 0)
+            self.assertEqual(litscout.main(["audit", task_dir, "--workers", "2"]), 0)
+
+        # 验证 FTS5 单源索引落盘与跨篇毫秒级检索
+        self.assertTrue(os.path.isfile(p["corpus_db"]))
+        qbuf = io.StringIO()
+        with redirect_stdout(qbuf):
+            self.assertEqual(litscout.main(["query", task_dir, "copper redemption"]), 0)
+        self.assertIn("R01", qbuf.getvalue())
+        self.assertIn("R02", qbuf.getvalue())
+
+        # 验证 Dossier 编译
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(litscout.main(["dossier", task_dir]), 0)
+        self.assertTrue(os.path.isfile(os.path.join(p["dossiers_dir"], "dossier_R01.md")))
+
+        # 对抗测试：篡改 1 词的 quote 必须被 commit-card 硬拦截并返回最接近片段提示
+        bad_payload = os.path.join(self.root, "bad_card.json")
+        pc.atomic_write_json(bad_payload, {
+            "paper_id": "R01",
+            "claims": [{
+                "claim_type": "author_claim",
+                "claim": "Tang Code allowed silver redemption.",
+                "quotes": ["Under Tang Code Article 25 doubtful crimes allow statutory silver redemption"],
+            }],
+        })
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            self.assertEqual(litscout.main(["commit-card", task_dir, "--input", bad_payload]), 1)
+        self.assertIn("最接近原文", err_buf.getvalue())
+
+        # 正常 Quote-First 自动锚定（不传 pdf_page/printed_page/SHA-256）→ 自动落卡 + 生成隔离复核包
+        good_payload = os.path.join(self.root, "good_card.json")
+        pc.atomic_write_json(good_payload, {
+            "paper_id": "R01",
+            "claims": [{
+                "claim_type": "author_claim",
+                "claim": "Tang Code Article 25 permitted statutory copper redemption for doubtful crimes.",
+                "quotes": ["Under Tang Code Article 25 doubtful crimes allow statutory copper redemption for fairness"],
+            }],
+            "topic_relevance": [{"relation_type": "support", "content": "Core statutory rule."}],
+            "limitations": [{"content": "Focused on statutory text."}],
+        })
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(litscout.main(["commit-card", task_dir, "--input", good_payload]), 0)
+        saved_card = pc.load_json(os.path.join(p["analysis_dir"], "R01.analysis.json"))
+        self.assertEqual(saved_card["claims"][0]["evidence"][0]["pdf_page"], 2)
+        self.assertEqual(saved_card["claims"][0]["evidence"][0]["printed_page"], "2")
+        self.assertTrue(os.path.isfile(os.path.join(p["reviews_dir"], "R01.review_pack.md")))
+
+        # 填回隔离复核 → validate → build
+        rev_path = os.path.join(p["reviews_dir"], "R01.review.json")
+        rev = pc.load_json(rev_path)
+        rev["reviews"][0]["result"] = "supported"
+        pc.atomic_write_json(rev_path, rev)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(litscout.main(["validate", task_dir]), 0)
+            self.assertEqual(litscout.main(["build", task_dir]), 0)
+            self.assertEqual(litscout.main(["stats", task_dir]), 0)
+
+        # 本地中文共被引挖掘测试（向 pages.json 注入共享引用书名）
+        for pid in ("R01", "R02"):
+            pp = os.path.join(p["text_dir"], "%s.pages.json" % pid)
+            doc = pc.load_json(pp)
+            doc["pages"][-1]["text"] += "\n参考文献：刘俊文《唐律疏议笺解》，戴建国《唐宋变革时期的法律与社会》。"
+            doc["text_sha256"] = pc.pages_text_sha256(doc["pages"])
+            pc.atomic_write_json(pp, doc)
+        sbuf = io.StringIO()
+        with redirect_stdout(sbuf):
+            self.assertEqual(litscout.main(["snowball", task_dir, "--mode", "local", "--min-freq", "2"]), 0)
+        self.assertIn("唐律疏议笺解", sbuf.getvalue())
+        self.assertIn("唐宋变革时期的法律与社会", sbuf.getvalue())
+
+    def test_composite_priority_scoring_and_preview_tiers(self):
+        """综合评分(相关性×权威性几何加权)、R<=1 离题硬门禁、三档 preview 与不足20篇缺口说明。"""
+        top_journal = {"paper_id": "R01", "relevance_score": 4, "authority_level": "A+", "year": 2025}
+        pop_mag = {"paper_id": "R02", "relevance_score": 5, "authority_level": "B-", "year": 2023}
+        phd_thesis = {"paper_id": "R03", "relevance_score": 4, "authority_level": "C", "year": 2010}
+        off_topic_top = {"paper_id": "R04", "relevance_score": 1, "authority_level": "A+", "year": 2025}
+
+        s_top, st_top = pc.compute_priority(top_journal)
+        s_pop, st_pop = pc.compute_priority(pop_mag)
+        s_phd, st_phd = pc.compute_priority(phd_thesis)
+        s_off, st_off = pc.compute_priority(off_topic_top)
+
+        self.assertGreater(s_top, s_pop)
+        self.assertEqual(st_top, 5)
+        self.assertEqual(st_pop, 3)
+        self.assertEqual(st_phd, 4)
+        self.assertEqual((s_off, st_off), (0.0, 1))
+        self.assertEqual(pc.priority_tier(top_journal), "core_deep")
+        self.assertEqual(pc.priority_tier(pop_mag), "direct_supplement")
+        self.assertEqual(pc.priority_tier(off_topic_top), "off_topic")
+
+        ordered = [p["paper_id"] for p in sorted([pop_mag, off_topic_top, phd_thesis, top_journal],
+                                                 key=pc.paper_sort_key)]
+        self.assertEqual(ordered, ["R01", "R03", "R02", "R04"])
+
+        # 验证 init 预置 search_plan 与 preview 三档视图及 <20 篇缺口说明
+        task_dir = os.path.join(self.root, "preview_task")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(litscout.main(["init", task_dir, "--topic", "冷门法制史测试"]), 0)
+        p = pc.task_paths(task_dir)
+        spec = pc.load_json(p["task_spec"])
+        self.assertEqual(spec["target_range"], "20-25")
+        self.assertIn("search_plan", spec)
+        spec["search_plan"]["shortfall_note"] = "经四轴检索仅存 3 篇强相关文献，不凑离题文献。"
+        pc.atomic_write_json(p["task_spec"], spec)
+
+        pc.atomic_write_json(p["papers"], {
+            "topic": "冷门法制史测试",
+            "papers": [
+                dict(top_journal, title="中古财产刑", authors=["张春海"], venue="北京大学学报",
+                     document_type="article", metadata_status="metadata_verified", verification_sources=["src"]),
+                dict(pop_mag, title="疑罪从赎考察", authors=["李雪林"], venue="法制博览",
+                     document_type="article", metadata_status="metadata_verified", verification_sources=["src"]),
+                dict(off_topic_top, title="无关顶刊", authors=["某甲"], venue="中国法学",
+                     document_type="article", metadata_status="metadata_verified", verification_sources=["src"]),
+            ],
+        })
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(litscout.main(["preview", task_dir]), 0)
+        out = buf.getvalue()
+        self.assertIn("第一档｜推荐优先下载精读", out)
+        self.assertIn("第二档｜直接切题补充", out)
+        self.assertIn("已自动排除离题候选（R<=1）：R04", out)
+        self.assertIn("经四轴检索仅存 3 篇强相关文献", out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,7 @@
 > 一条“五关卡”低幻觉管线：每一关独立验收，后一步不能补救前一步。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-![Version](https://img.shields.io/badge/version-3.1.0-blue)
+![Version](https://img.shields.io/badge/version-4.0.0-blue)
 ![Python](https://img.shields.io/badge/python-3.9%2B-green)
 
 面向法律、人文社科及交叉学科的文献调研场景：输入一个选题，输出**可追溯、可复核、不编造**的文献清单、逐篇摘要与综述矩阵。
@@ -102,30 +102,26 @@ $PY $CLI profile --set-lang zh_priority --institution "某大学" --portal "http
 $PY $CLI init 文献检索_示例选题_20261207 --topic "示例选题"
 # 2 断点续跑先看一屏状态面板（~20 行，省 10k+ tokens）
 $PY $CLI status 文献检索_示例选题_20261207
-# 3 结构化外文/DOI 检索（OpenAlex + Crossref，自动落 search_log.jsonl）与题录契约核验
-# metadata_verified 必须填 verification_sources；--verify-doi 会比对题名/作者/年份，冲突返回 1、请求失败返回 2
-$PY $CLI search 文献检索_示例选题_20261207 --query "keywords" --limit 15
-$PY $CLI check-meta 文献检索_示例选题_20261207 --verify-doi
-# 4 并发增量下载公开 PDF（三级回退，绝不覆盖已有登记）
-$PY $CLI fetch 文献检索_示例选题_20261207
-# 5 登记浏览器下载的 PDF / HTML / MD / TXT / DOCX / CAJ，扫漏并安全清理重复原件
-# 同名不同内容默认分配新文件名，不覆盖旧文件；确需替换时显式加 --replace
-$PY $CLI register 文献检索_示例选题_20261207 --file R01=/path/to/paper.pdf
-$PY $CLI register 文献检索_示例选题_20261207 --scan-dir ~/Downloads
-$PY $CLI register 文献检索_示例选题_20261207 --dedupe-dir ~/Downloads --apply
-# 6 增量身份审计＋文本提取＋自动刷新智能速读包（竖排单字换行自动折叠）
-$PY $CLI audit 文献检索_示例选题_20261207
-# 7 按需精准切片精读与引文定位，一键预填证据卡骨架（自动写双 SHA-256）
-$PY $CLI read 文献检索_示例选题_20261207 R01 --search "关键术语"
-$PY $CLI read 文献检索_示例选题_20261207 R01 --pages 12-15
-$PY $CLI read 文献检索_示例选题_20261207 R01 --locate "逐字引文"
-$PY $CLI init-card 文献检索_示例选题_20261207 R01 --claims 4
-# 8 批量预检并增量生成隔离复核模板＋±350 字上下文包 → 独立复核后验收
-$PY $CLI validate 文献检索_示例选题_20261207 --skeleton
-$PY $CLI validate 文献检索_示例选题_20261207
-# 9 同源一次生成矩阵、排序清单、摘要与阅读指南（零“待撰写”空占位）
-# Build 重算当前全文与源证据卡哈希；综合观察可在 03_工作底稿/synthesis.json 逐条绑定 claim
-$PY $CLI build 文献检索_示例选题_20261207
+# 3 零转抄批量导入知网/万方/维普/Zotero 题录（RIS/RefWorks/NoteExpress/BibTeX/CSV）或并发检索外文库
+$PY $CLI import-bib 文献检索_示例选题_20261208 export.ris cnki.txt
+$PY $CLI search 文献检索_示例选题_20261208 --query "keywords" --limit 15 --save
+$PY $CLI check-meta 文献检索_示例选题_20261208 --verify-doi --workers 16
+$PY $CLI preview 文献检索_示例选题_20261208      # 三档待确认清单（综合星级＝相关度×权威度）
+$PY $CLI stats 文献检索_示例选题_20261208
+# 4 OA 级联解析＋并发下载公开 PDF；批量下载全文自动按 magic bytes＋首页内容归位登记
+$PY $CLI fetch 文献检索_示例选题_20261208 --resolve-oa --workers 8
+$PY $CLI register 文献检索_示例选题_20261208 --scan-dir ~/Downloads --content-match --auto-register
+$PY $CLI register 文献检索_示例选题_20261208 --dedupe-dir ~/Downloads --apply
+# 5 多核 pymupdf 并行审计＋SQLite FTS5 单源索引＋引文雪球补漏经典
+$PY $CLI audit 文献检索_示例选题_20261208
+$PY $CLI snowball 文献检索_示例选题_20261208 --mode both
+# 6 BM25 预召回高密精读包（<6KB）＋跨全库毫秒级 FTS5 查证＋Quote-First 1ms 自动锚定建卡
+$PY $CLI dossier 文献检索_示例选题_20261208
+$PY $CLI query 文献检索_示例选题_20261208 "关键术语"
+$PY $CLI commit-card 文献检索_示例选题_20261208 --input card.json
+# 7 独立物理隔离复核后批量验收，同源一次生成四件交付物
+$PY $CLI validate 文献检索_示例选题_20261208
+$PY $CLI build 文献检索_示例选题_20261208
 ```
 
 > 原有 8 个独立脚本完整保留向后兼容；详细工作流与铁律见技能内 `SKILL.md` 与 `references/`。
@@ -136,7 +132,9 @@ $PY $CLI build 文献检索_示例选题_20261207
 |---|---|
 | `SKILL.md` | 精简主技能文件（渐进式披露、五关卡、统一 CLI 与铁律） |
 | `references/` | 按需参考手册：`sources.md`、`cnki_download.md`、`ranking.md`、`evidence.md` |
-| `scripts/litscout.py` | 统一 CLI 门面（`profile/init/status/search/check-meta/fetch/register/audit/read/init-card/validate/build`） |
+| `scripts/litscout.py` | 统一 CLI 门面（懒加载 ~25ms 冷启动；`profile/init/status/stats/import-bib/search/check-meta/fetch/register/audit/read/dossier/query/init-card/commit-card/validate/snowball/build`） |
+| `scripts/bib_importer.py` | 零转抄批量题录导入器（RIS/RefWorks/CNKI/万方/NoteExpress/BibTeX/CSV/JSON）与版本化内置核心期刊参考表 |
+| `scripts/corpus_index.py` | 纯标准库 SQLite FTS5 单源证据索引、BM25 Evidence Dossier 预召回、Quote-First 1ms 自动锚定与中文参考文献共被引挖掘 |
 | `scripts/pipeline_common.py` | 共享确定性基础层（用户档案、原子写、PDF/多格式解析、竖排折叠、哈希、目录契约） |
 | `scripts/fetch_pdfs.py` | 跨域名并发＋增量合并下载器（`urllib` → `curl` 浏览器头 → `curl` 纯净无跨站 Referer 三级回退） |
 | `scripts/register_pdf.py` | 多格式全文（PDF/HTML/MD/TXT/DOCX/CAJ）登记、下载目录扫漏与 SHA-256 安全去重 |
@@ -162,4 +160,4 @@ git pull --ff-only
 
 ## 版本与许可
 
-见 [CHANGELOG.md](CHANGELOG.md)（当前 v3.1.0）与 [LICENSE](LICENSE)（MIT © 2026 CHSO1N）。
+见 [CHANGELOG.md](CHANGELOG.md)（当前 v4.0.0）与 [LICENSE](LICENSE)（MIT © 2026 CHSO1N）。

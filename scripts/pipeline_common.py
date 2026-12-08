@@ -21,6 +21,16 @@ RELATION_TYPES = {"support", "challenge", "method", "material", "background", "g
 REVIEW_RESULTS = {"supported", "contradicted", "insufficient", "unclear"}
 COVERAGE_LEVELS = {"abstract_only", "structured_skim", "targeted_fulltext"}
 LANGUAGE_PREFERENCES = {"zh_priority", "zh_only", "balanced", "en_priority"}
+AUTHORITY_SCORES = {
+    "A+": 5.0,  # 顶刊（CLSCI / 顶级 CSSCI / SSCI Q1 / 公认奠基专著）
+    "A": 4.5,   # 一般 CSSCI / 北大核心 / 核心辑刊 / SSCI / SCI
+    "C": 3.8,   # 博士学位论文（体系完整、综述详尽）
+    "B": 2.5,   # AMI / 普通大学学报 / 同行评审专业期刊
+    "D": 2.5,   # 硕士学位论文
+    "B-": 1.8,  # 1-3页普及性法制杂志/无规范注释短评
+    "E": 1.8,   # 预印本 / 工作论文
+}
+AUTHORITY_LEVELS = set(AUTHORITY_SCORES)
 
 SUPPORTED_READABLE_EXTS = {".pdf", ".html", ".htm", ".md", ".txt", ".docx"}
 MANUAL_ONLY_EXTS = {".caj"}
@@ -89,6 +99,39 @@ def normalize_text(value):
                     if unicodedata.category(character) not in ("Cc", "Cf"))
     value = "".join(character for character in value if not character.isspace())
     return value.casefold()
+
+
+def normalize_with_offsets(value):
+    """单遍规范化并构建字符偏移映射（CJK 快速路径，避免逐字符调用 normalize_text）。
+
+    返回 (norm_text, orig_indices)，其中 orig_indices[i] 为 norm_text[i] 对应的原字符串下标。
+    与 normalize_text 保持相同语义（NFKC + 去空白/控制符 + 英文换行断词合并 + casefold）。
+    """
+    raw = value or ""
+    # 处理英文行尾断词连字符（保持原串位置映射用占位删除）
+    skip = set()
+    for match in re.finditer(r"(?<=[A-Za-z])[-‐‑–]\s*\n\s*(?=[a-z])", raw):
+        skip.update(range(match.start(), match.end()))
+    nfkc = unicodedata.normalize
+    cat = unicodedata.category
+    norm_chars = []
+    orig_indices = []
+    for idx, ch in enumerate(raw):
+        if idx in skip or ch == "\u00ad":
+            continue
+        o = ord(ch)
+        if 0x4E00 <= o <= 0x9FFF:
+            norm_chars.append(ch)
+            orig_indices.append(idx)
+            continue
+        if ch.isspace() or cat(ch) in ("Cc", "Cf"):
+            continue
+        folded = nfkc("NFKC", ch).casefold()
+        for nc in folded:
+            if not nc.isspace() and cat(nc) not in ("Cc", "Cf"):
+                norm_chars.append(nc)
+                orig_indices.append(idx)
+    return "".join(norm_chars), orig_indices
 
 
 def clean_controls(value):
@@ -321,16 +364,26 @@ class _HtmlTextExtractor(HTMLParser):
         return "\n".join(out).strip()
 
 
-def extract_alt_readable_text(path):
+def extract_alt_readable_text(path, force_format=None):
     """纯标准库提取 HTML / MD / TXT / DOCX 正文，返回 (full_text, doc_title, source_format)。"""
     ext = os.path.splitext(path)[1].lower()
+    fmt = (force_format or "").lower()
+    if not fmt:
+        if ext in (".html", ".htm"):
+            fmt = "html"
+        elif ext == ".md":
+            fmt = "md"
+        elif ext == ".txt":
+            fmt = "txt"
+        elif ext == ".docx":
+            fmt = "docx"
     size = os.path.getsize(path)
     if size > MAX_ALT_FILE_BYTES:
         raise PermanentPdfError("可读文件超过 50MB")
     if size < MIN_ALT_TEXT_BYTES:
         raise PermanentPdfError("可读文件内容过短(%dB)，疑似空页或错误页" % size)
 
-    if ext in (".html", ".htm"):
+    if fmt == "html":
         with open(path, encoding="utf-8", errors="replace") as handle:
             raw = handle.read()
         parser = _HtmlTextExtractor()
@@ -340,15 +393,15 @@ def extract_alt_readable_text(path):
             raise PermanentPdfError("HTML 正文有效字符过少，疑似登录拦截或空壳页")
         return text, parser.title.strip(), "html"
 
-    if ext in (".md", ".txt"):
+    if fmt in ("md", "txt"):
         with open(path, encoding="utf-8", errors="replace") as handle:
             text = handle.read().strip()
         if len(normalize_text(text)) < 80:
             raise PermanentPdfError("文本文件有效字符过少")
         first_line = next((ln.lstrip("# ").strip() for ln in text.splitlines() if ln.strip()), "")
-        return text, first_line, ("md" if ext == ".md" else "txt")
+        return text, first_line, fmt
 
-    if ext == ".docx":
+    if fmt == "docx":
         try:
             with zipfile.ZipFile(path) as zf:
                 xml_bytes = zf.read("word/document.xml")
@@ -367,7 +420,7 @@ def extract_alt_readable_text(path):
             raise PermanentPdfError("DOCX 正文有效字符过少")
         return text, (paras[0] if paras else ""), "docx"
 
-    raise PermanentPdfError("不支持的文本提取格式：%s" % ext)
+    raise PermanentPdfError("不支持的文本提取格式：%s" % (fmt or ext))
 
 
 def split_virtual_pages(full_text, chunk_chars=_VIRTUAL_SECTION_CHARS):
@@ -401,20 +454,70 @@ def split_virtual_pages(full_text, chunk_chars=_VIRTUAL_SECTION_CHARS):
     return pages
 
 
-def basic_readable_check(path):
-    """多格式统一基础校验，返回 (size, format_name, status)。"""
+def sniff_file_format(path):
+    """基于文件头 magic bytes 嗅探真实格式（优先于扩展名，兼容万方/机构库无后缀 PDF）。
+
+    返回 'pdf' | 'caj' | 'docx' | 'html' | 'md' | 'txt' | None。
+    """
     ext = os.path.splitext(path)[1].lower()
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(1024)
+    except OSError:
+        return None
+    if not head:
+        return ext.lstrip(".") or None
+    if b"CAJ" in head[:16] or b"COMPRESSTEXT" in head[:64]:
+        return "caj"
+    pdf_pos = head.find(b"%PDF-")
+    if pdf_pos >= 0:
+        before = head[:pdf_pos].lower()
+        if b"<html" not in before and b"<!doctype" not in before:
+            return "pdf"
+    head_lower = head.lstrip().lower()
+    if head_lower.startswith((b"<!doctype html", b"<html", b"<head", b"<meta", b"<!--")) or b"<html" in head_lower[:256]:
+        return "html"
+    if head.startswith(b"PK\x03\x04"):
+        try:
+            with zipfile.ZipFile(path) as zf:
+                if "word/document.xml" in zf.namelist():
+                    return "docx"
+        except Exception:
+            pass
+    if ext == ".pdf":
+        return "pdf"
+    if ext in MANUAL_ONLY_EXTS:
+        return "caj"
+    if ext in (".html", ".htm"):
+        return "html"
+    if ext == ".md":
+        return "md"
+    if ext == ".txt":
+        return "txt"
+    if ext == ".docx":
+        return "docx"
+    return None
+
+
+def basic_readable_check(path):
+    """多格式统一基础校验（magic bytes 优先于扩展名），返回 (size, format_name, status)。"""
+    ext = os.path.splitext(path)[1].lower()
+    # 若显式标记为 .pdf 但实际为 HTML/CAJ，交由 basic_pdf_check 输出明确拒收原因
     if ext == ".pdf":
         return basic_pdf_check(path), "pdf", "basic_valid"
-    if ext in MANUAL_ONLY_EXTS or is_caj_file(path):
+    sniffed = sniff_file_format(path)
+    if sniffed == "pdf":
+        return basic_pdf_check(path), "pdf", "basic_valid"
+    if sniffed == "caj" or ext in MANUAL_ONLY_EXTS or is_caj_file(path):
         size = os.path.getsize(path)
         if size < MIN_PDF_BYTES:
             raise PermanentPdfError("CAJ 文件过小(%dB)，疑似损坏或不完整" % size)
         return size, "caj", "caj_manual_only"
-    if ext in SUPPORTED_READABLE_EXTS:
-        extract_alt_readable_text(path)
-        return os.path.getsize(path), ("html" if ext == ".htm" else ext.lstrip(".")), "basic_valid"
-    raise PermanentPdfError("不支持的文件格式：%s（支持 PDF / HTML / MD / TXT / DOCX，或 CAJ 备读）" % ext)
+    if sniffed in ("html", "md", "txt", "docx") or ext in SUPPORTED_READABLE_EXTS:
+        fmt = sniffed or ("html" if ext == ".htm" else ext.lstrip("."))
+        extract_alt_readable_text(path, force_format=fmt)
+        return os.path.getsize(path), fmt, "basic_valid"
+    raise PermanentPdfError("不支持的文件格式：%s（支持 PDF / HTML / MD / TXT / DOCX，或 CAJ 备读）" % (ext or "<无扩展名>"))
 
 
 def paper_map(data):
@@ -456,14 +559,18 @@ def validate_paper_contract(paper):
                 or (isinstance(source, dict) and (source.get("url") or source.get("record_id")))
                 for source in sources or []):
             errors.append("metadata_verified 必须提供非空 verification_sources（权威 URL/记录 ID）")
-    stars = paper.get("relevance_stars")
-    if stars is not None:
-        valid_stars = (isinstance(stars, int) and not isinstance(stars, bool))
-        if isinstance(stars, str) and stars.strip().isdigit():
-            valid_stars = True
-            stars = int(stars.strip())
-        if not valid_stars or not (1 <= stars <= 5):
-            errors.append("relevance_stars 须为 1–5 的整数 (%r)" % paper.get("relevance_stars"))
+    for star_field in ("relevance_stars", "relevance_score"):
+        stars = paper.get(star_field)
+        if stars is not None:
+            valid_stars = (isinstance(stars, int) and not isinstance(stars, bool))
+            if isinstance(stars, str) and stars.strip().isdigit():
+                valid_stars = True
+                stars = int(stars.strip())
+            if not valid_stars or not (1 <= stars <= 5):
+                errors.append("%s 须为 1–5 的整数 (%r)" % (star_field, paper.get(star_field)))
+    auth = paper.get("authority_level")
+    if auth not in (None, "") and str(auth).strip().upper() not in AUTHORITY_LEVELS:
+        errors.append("authority_level 非法 (%r，须为 A+/A/B/B-/C/D/E 之一)" % auth)
     return errors
 
 
@@ -515,10 +622,69 @@ def is_non_preferred_version(paper):
     )
 
 
+def relevance_of(paper):
+    """提取纯相关度分（1-5）；优先读 relevance_score，缺省回退旧字段 relevance_stars。"""
+    raw = paper.get("relevance_score")
+    if raw is None:
+        raw = paper.get("relevance_stars")
+    try:
+        return max(0, min(5, int(raw or 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def authority_score_of(paper):
+    """将可参考性级别（A+/A/C/B/D/B-/E）映射为权威度分值；未核实按保守默认 B(2.5) 处理。"""
+    lvl = str(paper.get("authority_level") or "").strip().upper()
+    return AUTHORITY_SCORES.get(lvl, 2.5)
+
+
+def compute_priority(paper):
+    """综合相关度 R 与权威度 A 计算几何加权综合分 S 与综合星级（1-5★）。
+
+    公式：R <= 1 时硬门禁返回 (0.0, 1)（离题不计入）；
+         R >= 2 时 S = R^0.62 * A^0.38。
+    星级阈值：>=4.35 -> 5★；>=3.80 -> 4★；>=3.10 -> 3★；>=2.00 -> 2★；否则 1★。
+    """
+    rel = relevance_of(paper)
+    if rel <= 1:
+        return 0.0, (1 if rel == 1 else 0)
+    auth = authority_score_of(paper)
+    score = round((rel ** 0.62) * (auth ** 0.38), 2)
+    if score >= 4.35:
+        stars = 5
+    elif score >= 3.80:
+        stars = 4
+    elif score >= 3.10:
+        stars = 3
+    elif score >= 2.00:
+        stars = 2
+    else:
+        stars = 1
+    return score, stars
+
+
+def priority_tier(paper):
+    """返回三档下载与阅读推荐档位：core_deep / direct_supplement / background / off_topic。"""
+    rel = relevance_of(paper)
+    if rel <= 1:
+        return "off_topic"
+    score, pstars = compute_priority(paper)
+    lvl = str(paper.get("authority_level") or "").strip().upper()
+    if pstars >= 4 and (lvl in ("A+", "A", "C") or score >= 3.80):
+        return "core_deep"
+    if rel >= 4:
+        return "direct_supplement"
+    return "background"
+
+
 def paper_sort_key(paper):
+    score, pstars = compute_priority(paper)
+    rel = relevance_of(paper)
     return (
-        -int(paper.get("relevance_stars") or 0),
-        str(paper.get("authority_level") or "Z"),
+        -score,
+        -pstars,
+        -rel,
         -int(paper.get("year") or 0),
         natural_id_key(paper.get("paper_id")),
     )
@@ -622,6 +788,10 @@ def task_paths(task_dir):
         "search_log": os.path.join(work, "search_log.jsonl"),
         "download_report": os.path.join(work, "download_report.json"),
         "text_dir": text_dir,
+        "corpus_db": os.path.join(text_dir, "corpus.sqlite"),
+        "dossiers_dir": os.path.join(text_dir, "dossiers"),
+        "imports_dir": os.path.join(work, "imports"),
+        "snowball_report": os.path.join(work, "snowball_candidates.json"),
         "pdf_audit": os.path.join(text_dir, "pdf_audit.json"),
         "manual_identity": os.path.join(text_dir, "manual_identity_review.json"),
         "analysis_dir": os.path.join(work, "analysis"),

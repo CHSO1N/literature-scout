@@ -47,15 +47,15 @@ install_deps() {
 
     local pip="$venv_dir/bin/pip"
     "$pip" install --upgrade pip
-    "$pip" install -r "$skill_dir/requirements.txt"
+    if ! "$pip" install -r "$skill_dir/requirements.txt"; then
+        echo "提示：完整依赖（含 pymupdf）安装失败，回退为纯 Python 依赖 pypdf..." >&2
+        "$pip" install "pypdf>=4.0"
+    fi
 
     echo
     echo "安装完成。技能目录：$skill_dir"
     echo "验证命令："
     echo "  \"$venv_dir/bin/python\" \"$skill_dir/scripts/litscout.py\" --help"
-    echo
-    echo "可选：安装 pymupdf 以改善中文/多栏 PDF 提取："
-    echo "  \"$pip\" install pymupdf"
 }
 
 if [ "${1:-}" = "--in-place" ]; then

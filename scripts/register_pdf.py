@@ -11,6 +11,7 @@ CAJ 仅登记为 caj_manual_only 供用户本地备读，绝不冒充 PDF。
 """
 import argparse
 import os
+import re
 import sys
 import tempfile
 
@@ -24,12 +25,15 @@ from pipeline_common import (
     is_non_preferred_version,
     load_json,
     natural_id_key,
+    normalize_doi,
     normalize_text,
     paper_map,
+    sniff_file_format,
     validate_paper_contract,
 )
 
 ALL_SCAN_EXTS = SUPPORTED_READABLE_EXTS | MANUAL_ONLY_EXTS
+GENERIC_NAME_RE = re.compile(r"^(?:pdf|download|fulltext|article|paper|document|file|untitled)(?:\s*\(\d+\)|\s*[-_]\s*\d+)?$", re.I)
 
 
 def parse_assignment(value):
@@ -118,23 +122,59 @@ def register_one(paper, source, output_dir, replace=False):
     return entry
 
 
-def _iter_doc_files(directory):
+def _iter_doc_files(directory, include_sniffed=False):
     if not os.path.isdir(directory):
         return []
     out = []
     for name in sorted(os.listdir(directory)):
+        if name.startswith("."):
+            continue
         full = os.path.join(directory, name)
-        if os.path.isfile(full) and os.path.splitext(name)[1].lower() in ALL_SCAN_EXTS:
+        if not os.path.isfile(full):
+            continue
+        ext = os.path.splitext(name)[1].lower()
+        if ext in ALL_SCAN_EXTS:
             out.append(full)
+        elif include_sniffed and not ext:
+            if sniff_file_format(full) in ("pdf", "caj", "docx", "html"):
+                out.append(full)
     return out
+
+
+def _extract_head_text(path, fmt):
+    """仅抽取前 2 页文本用于无语义文件名内容扫漏（pymupdf 下约 1-2ms/文件）。"""
+    if fmt == "pdf":
+        try:
+            try:
+                import pymupdf as _fitz
+            except ImportError:
+                import fitz as _fitz
+            doc = _fitz.open(path)
+            try:
+                parts = [doc.load_page(i).get_text("text") or "" for i in range(min(2, len(doc)))]
+                meta_title = (doc.metadata or {}).get("title") or ""
+                return "\n".join(parts), meta_title
+            finally:
+                doc.close()
+        except Exception:
+            pass
+        try:
+            from pypdf import PdfReader
+            reader = PdfReader(path, strict=False)
+            parts = [(reader.pages[i].extract_text() or "") for i in range(min(2, len(reader.pages)))]
+            meta_title = (reader.metadata.title or "") if reader.metadata else ""
+            return "\n".join(parts), meta_title
+        except Exception:
+            return "", ""
+    return "", ""
 
 
 def _existing_hashes(output_dir):
     return {file_sha256(path): path for path in _iter_doc_files(output_dir)}
 
 
-def scan_unregistered(scan_dir, papers, by_id, output_dir):
-    """扫描下载目录，按文件名与台账中未下载的 metadata_verified 论文做候选匹配（PDF 优先）。"""
+def scan_unregistered(scan_dir, papers, by_id, output_dir, content_match=False):
+    """扫描下载目录，按文件名与（无语义文件名/显式开启时）PDF 首页文本做候选匹配（PDF 优先）。"""
     scan_dir = os.path.abspath(os.path.expanduser(scan_dir))
     if not os.path.isdir(scan_dir):
         raise ValueError("扫描目录不存在：%s" % scan_dir)
@@ -147,7 +187,7 @@ def scan_unregistered(scan_dir, papers, by_id, output_dir):
              or not os.path.isfile(by_id.get(pid, {}).get("path") or ""))
     }
     candidates = []
-    for path in _iter_doc_files(scan_dir):
+    for path in _iter_doc_files(scan_dir, include_sniffed=True):
         try:
             _, fmt, _ = basic_readable_check(path)
             digest = file_sha256(path)
@@ -155,7 +195,8 @@ def scan_unregistered(scan_dir, papers, by_id, output_dir):
             continue
         if digest in known_hashes:
             continue
-        norm_name = normalize_text(os.path.splitext(os.path.basename(path))[0])
+        stem = os.path.splitext(os.path.basename(path))[0]
+        norm_name = normalize_text(stem)
         hits = []
         for pid, paper in missing.items():
             titles = [paper.get("title") or "", paper.get("alt_title") or ""]
@@ -176,6 +217,25 @@ def scan_unregistered(scan_dir, papers, by_id, output_dir):
             if title_hit:
                 score = (3 if fmt == "pdf" else 2) if author_hit else 1
                 hits.append((pid, score, fmt))
+        # 文件名未命中且（开启 --content-match 或文件名形如万方默认 pdf / download.pdf）→ 读取前 2 页内容匹配
+        if not hits and fmt == "pdf" and (content_match or GENERIC_NAME_RE.match(stem) or len(norm_name) <= 6):
+            head_text, meta_title = _extract_head_text(path, fmt)
+            norm_head = normalize_text(head_text + "\n" + meta_title)
+            if len(norm_head) >= 30:
+                from audit_pdf import author_match, best_title_match
+                for pid, paper in missing.items():
+                    titles = [t for t in (paper.get("title"), paper.get("alt_title")) if t]
+                    authors = list(paper.get("authors") or []) + list(paper.get("alt_authors") or [])
+                    doi = normalize_doi(paper.get("doi"))
+                    doi_hit = bool(doi and normalize_text(doi) in norm_head)
+                    t_score, _ = best_title_match(titles, head_text)
+                    a_hit = author_match(authors, head_text)
+                    if doi_hit and t_score >= 0.85:
+                        hits.append((pid, 4, fmt))
+                    elif t_score >= 0.88 and a_hit:
+                        hits.append((pid, 3, fmt))
+                    elif t_score >= 0.92 and not authors:
+                        hits.append((pid, 2, fmt))
         if hits:
             hits.sort(key=lambda t: (-t[1], natural_id_key(t[0])))
             candidates.append((path, hits))
@@ -207,6 +267,8 @@ def main(argv=None):
     parser.add_argument("--file", action="append", default=[],
                         help="Rxx=/path/to/file.<ext>，可重复")
     parser.add_argument("--scan-dir", help="扫描下载目录查找漏登记文献")
+    parser.add_argument("--content-match", action="store_true",
+                        help="配合 --scan-dir，对所有未命中文件名的 PDF 自动读取前 2 页内容匹配台账（无后缀/通用名默认自动开启）")
     parser.add_argument("--auto-register", action="store_true",
                         help="配合 --scan-dir，自动登记唯一高置信匹配（标题+作者均命中）")
     parser.add_argument("--dedupe-dir", help="查找/清理下载目录中与 output-dir SHA-256 一致的重复副本")
@@ -226,7 +288,8 @@ def main(argv=None):
 
     assignments = [parse_assignment(value) for value in args.file]
     if args.scan_dir:
-        candidates = scan_unregistered(args.scan_dir, papers, by_id, output_dir)
+        candidates = scan_unregistered(args.scan_dir, papers, by_id, output_dir,
+                                       content_match=args.content_match)
         if not candidates:
             print("扫漏：未发现匹配台账的漏登记文献。")
         else:

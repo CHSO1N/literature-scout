@@ -38,6 +38,7 @@ from pipeline_common import (
     load_json,
     location_label,
     normalize_text,
+    normalize_with_offsets,
     pages_text_sha256,
     printed_page_error,
 )
@@ -83,13 +84,20 @@ def _evidence_page_text(item, pages_by_number):
     return pages_by_number[p1].get("text") or "", None
 
 
-def locate_quote(quote, pages_by_number):
+def locate_quote(quote, pages_by_number, norm_cache=None):
     """全篇搜索引文，返回 (单页命中列表, 相邻跨页命中列表)。"""
     target = normalize_text(quote)
     if not target:
         return [], []
     ordered = sorted(pages_by_number)
-    single = [n for n in ordered if target in normalize_text(pages_by_number[n].get("text") or "")]
+    cache = norm_cache if norm_cache is not None else {}
+
+    def _norm(n):
+        if n not in cache:
+            cache[n] = normalize_text(pages_by_number[n].get("text") or "")
+        return cache[n]
+
+    single = [n for n in ordered if target in _norm(n)]
     if single:
         return single, []
     cross = []
@@ -97,15 +105,12 @@ def locate_quote(quote, pages_by_number):
         n1, n2 = ordered[idx], ordered[idx + 1]
         if n2 != n1 + 1:
             continue
-        combined = ((pages_by_number[n1].get("text") or "")
-                    + "\n"
-                    + (pages_by_number[n2].get("text") or ""))
-        if target in normalize_text(combined):
+        if target in (_norm(n1) + _norm(n2)):
             cross.append((n1, n2))
     return [], cross
 
 
-def validate_claim(claim, paper_id, pages_by_number, min_quote_len=DEFAULT_MIN_QUOTE_LEN):
+def validate_claim(claim, paper_id, pages_by_number, min_quote_len=DEFAULT_MIN_QUOTE_LEN, norm_cache=None):
     errors = []
     claim_id = claim.get("claim_id", "")
     if not claim_id or not claim_id.startswith(paper_id + "-"):
@@ -118,6 +123,13 @@ def validate_claim(claim, paper_id, pages_by_number, min_quote_len=DEFAULT_MIN_Q
     if not isinstance(evidence, list) or not evidence:
         errors.append("claim 至少绑定一条原文证据")
         return errors
+    cache = norm_cache if norm_cache is not None else {}
+
+    def _norm_page(n):
+        if n not in cache:
+            cache[n] = normalize_text(pages_by_number[n].get("text") or "")
+        return cache[n]
+
     total_norm_len = 0
     for item in evidence:
         page_number = item.get("pdf_page")
@@ -140,8 +152,9 @@ def validate_claim(claim, paper_id, pages_by_number, min_quote_len=DEFAULT_MIN_Q
             errors.append("%s 的引文过短（规范化后仅 %d 字符，须 ≥%d）"
                           % (page_desc, len(norm_quote), min_quote_len))
             continue
-        if norm_quote not in normalize_text(page_text):
-            single, cross = locate_quote(quote, pages_by_number)
+        target_norm = (_norm_page(page_number) + _norm_page(page_end)) if page_end is not None else _norm_page(page_number)
+        if norm_quote not in target_norm:
+            single, cross = locate_quote(quote, pages_by_number, norm_cache=cache)
             if single:
                 errors.append("引文未在 %s 逐字定位；实际见于 p.%s（请改页码）"
                               % (page_desc, "、p.".join(str(h) for h in single)))
@@ -204,26 +217,14 @@ def validate_linked_sections(analysis, passed_claim_ids, all_claim_ids):
 
 
 def _extract_quote_context(quote, raw_page_text, window=CONTEXT_WINDOW):
-    """在清洗后的原文页中定位引文并截取前后 ±window 字符，防断章取义。"""
+    """在清洗后的原文页中定位引文并截取前后 ±window 字符，防断章取义（单遍 CJK 快速偏移映射）。"""
     cleaned = clean_controls(raw_page_text or "")
     if not cleaned:
         return ""
-    # 构建清洗后字符串与规范化字符的索引映射
-    norm_chars = []
-    orig_indices = []
-    for idx, ch in enumerate(cleaned):
-        if ch.isspace() or ch == "\u00ad":
-            continue
-        n = normalize_text(ch)
-        if not n:
-            continue
-        for nc in n:
-            norm_chars.append(nc)
-            orig_indices.append(idx)
-    norm_page = "".join(norm_chars)
+    norm_page, orig_indices = normalize_with_offsets(cleaned)
     norm_quote = normalize_text(quote)
     pos = norm_page.find(norm_quote)
-    if pos < 0:
+    if pos < 0 or not orig_indices:
         return re.sub(r"\s+", " ", format_readable_text(cleaned[:window * 2])).strip()
     start_orig = orig_indices[pos]
     end_pos = min(len(orig_indices) - 1, pos + len(norm_quote) - 1)
@@ -250,6 +251,7 @@ def run_validation(analysis, text_document, reviews=None, min_quote_len=DEFAULT_
     claims = []
     requests = []
     precheck_errors = []
+    norm_cache = {}
     for original in analysis["claims"]:
         claim = copy.deepcopy(original)
         claim_id = claim.get("claim_id", "")
@@ -257,7 +259,8 @@ def run_validation(analysis, text_document, reviews=None, min_quote_len=DEFAULT_
         if claim_id in seen_ids:
             local_errors.append("claim_id 重复")
         seen_ids.add(claim_id)
-        local_errors.extend(validate_claim(claim, paper_id, pages, min_quote_len=min_quote_len))
+        local_errors.extend(validate_claim(claim, paper_id, pages, min_quote_len=min_quote_len,
+                                           norm_cache=norm_cache))
         if local_errors:
             precheck_errors.append("%s: %s" % (claim_id or "<无ID>", "；".join(local_errors)))
 

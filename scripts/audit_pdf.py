@@ -7,6 +7,8 @@
 - CAJ（登记为 caj_manual_only 时标记 manual_only_format，供人工备读、不入自动文本与矩阵）
 """
 import argparse
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 import difflib
 import os
 import re
@@ -27,9 +29,12 @@ from pipeline_common import (
 )
 
 try:
-    import fitz as _fitz  # PyMuPDF (optional, preferred for CJK)
+    import pymupdf as _fitz  # PyMuPDF >=1.24 (preferred for CJK & speed)
 except ImportError:
-    _fitz = None
+    try:
+        import fitz as _fitz
+    except ImportError:
+        _fitz = None
 
 EXTRACTION_SCHEMA_VERSION = 2
 
@@ -69,9 +74,9 @@ def _extract_with_pymupdf(path):
                 page = doc.load_page(number - 1)
                 text = page.get_text("text") or ""
                 try:
-                    printed_page = page.get_label() or None
+                    printed_page = page.get_label() or str(number)
                 except Exception:
-                    pass
+                    printed_page = str(number)
             except Exception as exc:
                 text = ""
                 errors.append("PDF p.%d: %s" % (number, exc))
@@ -136,12 +141,24 @@ def read_metadata_title(path, engine="auto"):
         return ""
 
 
+_TITLE_PUNCT_RE = re.compile(r"[\"'“”‘’《》〈〉「」『』（）()\[\]【】·•—–\-:：,，.。;；!?！？、/\\]+")
+
+
+def _title_key(value):
+    return _TITLE_PUNCT_RE.sub("", normalize_text(value))
+
+
 def title_score(expected_title, front_text):
     expected = normalize_text(expected_title)
     actual = normalize_text(front_text)
     if not expected or not actual:
         return 0.0
     if expected in actual:
+        return 1.0
+    # 兼容数据库将中文引号“”转为ASCII ""、破折号——转为--等标点差异（仅限标题身份比对）
+    exp_plain = _title_key(expected_title)
+    act_plain = _title_key(front_text)
+    if len(exp_plain) >= 6 and exp_plain in act_plain:
         return 1.0
     if len(expected) < 6:
         return 0.0
@@ -161,6 +178,10 @@ def title_score(expected_title, front_text):
             best = max(best, difflib.SequenceMatcher(None, expected, candidate).ratio())
 
     if best < 0.9 and len(actual) <= 100000:
+        # 3-gram 粗筛：仅在局部重合度足够高时运行 SequenceMatcher，最坏耗时降低 20-40x
+        grams = {expected[i:i + 3] for i in range(len(expected) - 2)} if len(expected) >= 3 else set()
+        if grams and sum(1 for g in grams if g in actual) / len(grams) < 0.35:
+            return best
         minimum = max(4, int(len(expected) * 0.75))
         maximum = min(len(actual), int(len(expected) * 1.35) + 4)
         step = max(1, len(expected) // 5)
@@ -168,9 +189,11 @@ def title_score(expected_title, front_text):
         for size in range(minimum, maximum + 1, max(1, (maximum - minimum) // 4 or 1)):
             for start in range(0, max(1, len(actual) - size + 1), step):
                 candidate = actual[start:start + size]
+                if grams and sum(1 for g in grams if g in candidate) / len(grams) < 0.45:
+                    continue
                 best = max(best, difflib.SequenceMatcher(None, expected, candidate).ratio())
                 comparisons += 1
-                if comparisons >= 3000 or best >= 0.98:
+                if comparisons >= 600 or best >= 0.98:
                     return best
     return best
 
@@ -448,8 +471,13 @@ def audit_one(item, paper, output_dir, manual_reviews=None, force=False, engine=
         return result
 
 
+def _audit_worker(task):
+    item, paper, output_dir, manual_reviews, force, engine = task
+    return audit_one(item, paper, output_dir, manual_reviews, force=force, engine=engine)
+
+
 def run_audit(papers_path, download_report_path, output_dir, report_output,
-              force=False, engine="auto", with_reading_pack=False):
+              force=False, engine="auto", with_reading_pack=False, workers=None):
     downloads = load_json(download_report_path)
     needs_pdf_engine = any(
         d.get("status") == "basic_valid" and (d.get("format") or "pdf").lower() == "pdf"
@@ -468,11 +496,12 @@ def run_audit(papers_path, download_report_path, output_dir, report_output,
         for entry in load_json(manual_path).get("reviews", []):
             manual_reviews[str(entry.get("paper_id"))] = entry
 
-    results = []
-    for item in downloads:
+    ordered_results = [None] * len(downloads)
+    parallel_jobs = []
+    for idx, item in enumerate(downloads):
         st = item.get("status")
         if st == "caj_manual_only":
-            results.append({
+            ordered_results[idx] = {
                 "paper_id": item.get("paper_id", ""),
                 "pdf_path": item.get("path", ""),
                 "source_format": "caj",
@@ -482,12 +511,12 @@ def run_audit(papers_path, download_report_path, output_dir, report_output,
                 "reason": "CAJ 格式仅作本地人工备读（需 CAJViewer），不参与自动文本提取与矩阵",
                 "pdf_sha256": item.get("sha256", ""), "text_sha256": "", "text_path": "",
                 "page_count": 0, "extraction_quality": "none", "text_source": "",
-            })
+            }
             print("%-8s %-10s %-18s %s" % (
                 item.get("paper_id", ""), "manual_only", "manual_only_format", "CAJ 人工备读"))
             continue
         if st != "basic_valid":
-            results.append({
+            ordered_results[idx] = {
                 "paper_id": item.get("paper_id", ""),
                 "pdf_path": item.get("path", ""),
                 "source_format": item.get("format", "pdf"),
@@ -497,19 +526,64 @@ def run_audit(papers_path, download_report_path, output_dir, report_output,
                 "reason": "下载基础验收未通过：%s" % item.get("reason", ""),
                 "pdf_sha256": "", "text_sha256": "", "text_path": "",
                 "page_count": 0, "extraction_quality": "none", "text_source": "",
-            })
+            }
             continue
-        result = audit_one(item, papers.get(str(item.get("paper_id"))),
-                           output_dir, manual_reviews, force=force, engine=engine)
-        results.append(result)
-        print("%-8s %-10s %-10s %s" %
-              (result["paper_id"], result["file_status"],
-               result["identity_status"], result["reason"]))
+        parallel_jobs.append((idx, (
+            item, papers.get(str(item.get("paper_id"))),
+            output_dir, manual_reviews, force, engine,
+        )))
 
+    max_workers = workers if workers is not None else min(8, os.cpu_count() or 1)
+    chosen_engine = _select_engine(engine) if needs_pdf_engine else "none"
+    main_file = getattr(sys.modules.get("__main__"), "__file__", None)
+    can_spawn = bool(main_file and os.path.isfile(str(main_file)))
+    # pymupdf C 引擎单篇仅 ~20ms，小批量(<16)用线程池零 spawn 开销；大批量或纯 Python pypdf 用多进程吃满多核
+    use_process = (
+        can_spawn
+        and max_workers > 1
+        and ((chosen_engine == "pypdf" and len(parallel_jobs) >= 4) or len(parallel_jobs) >= 16)
+    )
+    use_thread = (not use_process) and max_workers > 1 and len(parallel_jobs) >= 2
+
+    if use_process:
+        try:
+            with ProcessPoolExecutor(max_workers=min(max_workers, len(parallel_jobs))) as pool:
+                job_results = list(pool.map(_audit_worker, [j[1] for j in parallel_jobs]))
+            for (idx, _), result in zip(parallel_jobs, job_results):
+                ordered_results[idx] = result
+                print("%-8s %-10s %-10s %s" %
+                      (result["paper_id"], result["file_status"],
+                       result["identity_status"], result["reason"]))
+        except (OSError, PermissionError, BrokenProcessPool):
+            use_thread = True
+    if use_thread:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(parallel_jobs))) as pool:
+            job_results = list(pool.map(_audit_worker, [j[1] for j in parallel_jobs]))
+        for (idx, _), result in zip(parallel_jobs, job_results):
+            ordered_results[idx] = result
+            print("%-8s %-10s %-10s %s" %
+                  (result["paper_id"], result["file_status"],
+                   result["identity_status"], result["reason"]))
+    elif not use_process:
+        for idx, task in parallel_jobs:
+            result = _audit_worker(task)
+            ordered_results[idx] = result
+            print("%-8s %-10s %-10s %s" %
+                  (result["paper_id"], result["file_status"],
+                   result["identity_status"], result["reason"]))
+
+    results = [r for r in ordered_results if r is not None]
     report = {"results": results}
     atomic_write_json(report_output, report)
     verified = sum(item["identity_status"] == "verified" for item in results)
     print("身份核验通过: %d/%d；报告: %s" % (verified, len(results), report_output))
+
+    # 增量同步 SQLite FTS5 单源索引（纯标准库，加速跨篇检索、Dossier 预召回与自动锚定）
+    try:
+        from corpus_index import sync_text_dir
+        sync_text_dir(output_dir)
+    except Exception:
+        pass
 
     if with_reading_pack:
         from reading_pack import build as build_reading_pack

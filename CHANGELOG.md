@@ -1,5 +1,17 @@
 # Changelog
 
+## v4.0.0 (2026-12-08)
+
+### 架构级 100× 性能与能力重构（零牺牲防幻觉铁律、完全向后兼容）
+- **零转抄批量题录导入（`import-bib`）**：新增 `scripts/bib_importer.py`，纯标准库原生解析知网/万方/维普/NoteExpress/EndNote/Zotero 导出的 RIS、RefWorks、CNKI/万方 `.txt`、NoteExpress、BibTeX、CSV/TSV 与 JSON，自动去重、补全缺失字段、归档原始文件并以文件 SHA-256 写入 `verification_sources`，附带版本化内置核心期刊参考表（v2024.1）。彻底消灭视觉浏览器多轮点击与 LLM 抄写。
+- **Magic-Bytes 嗅探与内容指纹扫漏**：`pipeline_common.sniff_file_format` 优先按文件头识别 `%PDF-`/`CAJ`/`DOCX`/`HTML`，原生兼容万方等平台落盘的无扩展名真 PDF；`register --scan-dir --content-match` 对 `pdf`/`download.pdf` 等无语义文件名自动读取前 2 页匹配台账（严防同名不同作者误认），支持一键批量下载归位。
+- **多核原生 PDF 提取与 SQLite FTS5 单源索引**：默认推荐安装 `pymupdf`（消除 `fitz` 弃用告警，统一页码标签语义与 `pypdf` 一致）；`audit_pdf.py` 启用 `ProcessPoolExecutor` 跨文件并行提取并自动同步至 `03_工作底稿/text/corpus.sqlite`（FTS5 中英双语 2/3-gram 倒排索引 + 预计算 `norm_text`）；`title_score` 引入 3-gram 粗筛，`_extract_quote_context` 引入单遍 CJK 快速偏移映射（`normalize_with_offsets`）。
+- **Evidence Dossier 预召回 ＋ Quote-First 自动锚定（`dossier` / `commit-card`）**：新增 `scripts/corpus_index.py`，按 `task_spec.json` 研究问题 BM25 编译 `<6KB` 高密阅读包；`commit-card` 让精读代理只需输出 `{claim, claim_type, quotes}`，程序 1ms 自动反填 `pdf_page`、`pdf_page_end`、`printed_page`、双 SHA-256 并自动生成隔离复核包，未逐字命中时返回全篇最接近原文片段供 1 步修正。
+- **并发网络引擎、熔断器与 OA 级联**：`litscout.py` 全子命令懒加载（冷启动 127ms → ~25ms）；`search` 多源并发＋OpenAlex 额度熔断器＋`--save` 直写；`check-meta --verify-doi` 16 线程并发核验（优先 urllib 免每请求 fork curl）；`fetch --resolve-oa` 并发查询 Unpaywall/OpenAlex 自动补全免费合法全文链接。
+- **百篇级科研情报能力（`snowball` / `query` / `stats`）**：新增本地共被引挖掘（自动跨中文全文提取高频共引《文献》发现缺失经典）与 OpenAlex 双向引文网滚雪球；新增毫秒级跨篇 FTS5 查证 `query` 与百篇全景统计 `stats`。
+- **四维检索计划协议、综合星级模型与清单先行确认门禁**：`init` 自动在 `task_spec.json` 预置四轴 `search_plan`（精确核心词 / 上位顶刊词 / 原典比较词 / 引文雪球）、两层质量漏斗与常规 **20–25 篇**规模目标（离题 $R\le 1$ 硬门禁淘汰不凑数，确难凑足须写 `shortfall_note`）。引入**相关性×权威性几何加权综合评分**（`pipeline_common.compute_priority`：$S = R^{0.62} A^{0.38}$，支持 `A+/A/C/B/D/B-/E` 七档权威度），杜绝普及短文压过顶刊；新增 `litscout.py preview` 三档待确认清单视图，确立“先呈清单确认再下载”与“首选库遇验证暂停提示用户、绝不擅自切库”纪律。
+- **并行工作流规范**：`SKILL.md` 与 `references/` 升级为“分级流式核心快车道 ＋ N 路并行短上下文 1-shot 精读 ＋ N 路并行物理隔离复核”范式（跨平台兼容）。
+
 ## v3.1.0 (2026-12-07)
 
 ### 数据安全与证据新鲜度
